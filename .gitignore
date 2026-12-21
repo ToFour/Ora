@@ -215,3 +215,8 @@ playground.env
 
 # exported sim scenes a real station's 3D view draws (playground tools/export_scenes.py)
 .real-scenes/
+
+# Local PiPER station observations and service recovery
+piper.local.json
+cube-cup*.json
+resume-vllm.sh
