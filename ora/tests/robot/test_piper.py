@@ -36,28 +36,6 @@ def test_state_axes_and_grip(pair):
     assert state[:, 9].tolist() == [0, 1]
 
 
-def test_one_anchor_per_chunk(pair):
-    q = np.zeros((2, 7))
-    target = q.copy()
-    target[:, 0] = 0.02
-    a = pair.encode(target).reshape(2, 10)
-    a[:, :3] -= pair.encode(q).reshape(2, 10)[:, :3]
-    c, s = np.cos(0.02), np.sin(0.02)
-    a[:, 3:9] = [c, s, 0, -s, c, 0]
-    plan = pair.plan(q, np.tile(a.flatten(), (5, 1)))
-    assert plan.shape == (5, 2, 7)
-    np.testing.assert_allclose(plan[1:], np.tile(plan[:1], (4, 1, 1)), atol=1e-5)
-    np.testing.assert_allclose(pair.encode(plan[-1]), pair.encode(target), atol=1e-5)
-
-
-@pytest.mark.parametrize("column,value", [(0, np.nan), (0, 1.0), (9, -0.2), (19, 1.2), (13, 0)])
-def test_reject_invalid_or_unreachable(pair, column, value):
-    actions = np.tile([0, 0, 0, 1, 0, 0, 0, 1, 0, 0], (5, 2)).astype(float)
-    actions[0, column] = value
-    with pytest.raises(ValueError):
-        pair.plan(np.zeros((2, 7)), actions)
-
-
 def test_stale_feedback():
     arm = SimpleNamespace(get_joint_angles=lambda: SimpleNamespace(timestamp=0))
     grip = SimpleNamespace(get_gripper_status=lambda: None)
@@ -77,42 +55,3 @@ def test_camera_binding(tmp_path):
     )
     with pytest.raises(ValueError, match="binding"):
         site_config(tmp_path)
-
-
-def test_execute_uses_complete_chunk(monkeypatch):
-    from ora.robot import piper_replay as replay
-
-    anchor = np.zeros((2, 7))
-    knots = np.zeros((5, 2, 7))
-    actions = np.zeros((5, 20))
-    calls = []
-
-    def plan(q, chunk, **kwargs):
-        assert chunk is actions
-        assert kwargs == {"retime": True}
-        return knots
-
-    def segments(pair, q, targets, **kwargs):
-        assert targets.shape == (5, 2, 7)
-        return [targets]
-
-    monkeypatch.setattr(replay, "free_space", segments)
-    monkeypatch.setattr(replay, "checked", lambda arms: anchor)
-    monkeypatch.setattr(replay, "follow", lambda arms, q, targets: calls.append(targets))
-    replay.execute_chunk(SimpleNamespace(plan=plan), [], anchor, actions)
-    assert len(calls) == 1
-    assert calls[0][0].shape[0] == 5
-
-
-def test_rejected_chunk_sends_no_commands(monkeypatch):
-    from ora.robot import piper_replay as replay
-
-    def reject(*args, **kwargs):
-        raise ValueError("Unreachable pose")
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("Rejected trajectory reached hardware")
-
-    monkeypatch.setattr(replay, "follow", forbidden)
-    with pytest.raises(ValueError, match="Unreachable"):
-        replay.execute_chunk(SimpleNamespace(plan=reject), [], np.zeros((2, 7)), np.zeros((5, 20)))

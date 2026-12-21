@@ -1,44 +1,36 @@
 # Standard PiPER pair
 
-Run `scripts/piper.sh --probe` to read two SocketCAN arms and three RGB feeds. Run
-`scripts/piper.sh --prompt "Put the yellow cube in the cup."` for one prediction, or
-`scripts/piper.sh` to keep BF16 weights resident between independent prompts. These
-commands never send motion or enable requests. The JSON record contains the measured
-anchor (radians and opening in metres), model state, five tokens, five 20D actions
-and inference time. IK diagnostics follow the JSON.
-
-This launcher targets a station with an existing local RGB-D snapshot service
-on port 8766, pyAgxArm, and a Fast-RUA station export. Set PIPER_PYTHON and PIPER_SDK
-to override the interpreter and SDK checkout. Tested with torch 2.10, transformers
-5.5.4, accelerate, scipy, numpy, pillow, python-can and the repository on PYTHONPATH.
-Use --model for a local Ora BF16 checkpoint, --site for the station directory and
---firmware for the SDK profile (v183 for S-V1.8-6).
-
-The adapter checks active calibration and camera serials, loads both chains and TCP
-mounts from the calibrated URDF, and aligns their midpoint with the Ora yam_box
-frame. Table +Y becomes forward, +X becomes right. Finger opening is normalized from
-70 mm open to 0 mm closed. Each pose is relative to the same observation, with the
-rotation delta applied on the left. Images retain native 4:3 coverage. The HF reference follows the opening text turn, retains text history, and routes
-subsequent observations to text or complete five-token FSQ actions. It recomputes
-the short context and does not reproduce the official recurrent streaming runtime.
-
-The separate piper_replay module is limited to supervised, retimed open-gripper
-motion near park. It assumes already enabled arms in joint position mode, checks
-feedback and waits at every knot. It sets speed to 5 percent and leaves the last
-target active. It cannot check scene obstacles, self-collision or cable slack.
-A fault interrupts new commands, not the hardware controller. Keep physical stop
-access and verify the entire swept volume. Never replay a stale observation.
-
-Run physical closed-loop inference on the station with
+On the station, install the official SGLang environment and apply its streaming
+patch using the supplied environment scripts. Keep the policy server and robot
+client in separate terminals.
 
 ```bash
-scripts/piper.sh --execute --prompt "Put the yellow cube in the cup."
+cd ~/code/Ora
+serving/sglang/run.sh ~/models/Ora-BF16 0 18060 \
+  --camera base_0_rgb=540x960 --camera left_wrist_0_rgb=360x640 --camera right_wrist_0_rgb=360x640 \
+  --max-clients 1 --max-context-tokens 16384 --prefill-graph off \
+  --engine-json '{"attention_backend":"triton","enable_mixed_chunk":true,"cuda_graph_config":{"decode":{"backend":"disabled"},"prefill":{"backend":"disabled"}}}'
 ```
 
-The adapter executes all five poses before capturing the next observation. It runs
-until the model reports completion, a check fails, or the operator interrupts.
-The execute flag belongs to this PiPER adapter. The five-step horizon comes from
-the checkpoint. Playback is slowed for this hardware and does not achieve official
-30 Hz timing. Current motion checks support open-gripper hovering and approaching
-the tabletop. Contact, closing around an object, and completed pick-and-place
-have not been qualified. The process exits before sending a rejected trajectory.
+```bash
+cd ~/code/Ora
+./scripts/piper.sh --prompt "Put the yellow cube in the cup."
+./scripts/piper.sh --execute --prompt "Put the yellow cube in the cup."
+```
+
+The first client command prints one model chunk. The second sends motion through
+pyAgxArm. Use `--probe` to verify cameras and feedback without loading the model.
+
+The launcher uses the official streaming client, real-preset camera dimensions,
+JPEG quality 85 and the real preset's text and action sampling. It shares Ora's
+virtual-leader IK and linear playback, with five targets on a 30 Hz clock.
+Observation capture starts when a chunk begins. Actual throughput depends on
+inference latency and the PiPER controller's configured speed. This station uses
+640×480 RGB-D source images and resizes them to the YAM box input contract.
+The robot model comes from the active calibrated PiPER URDF. The PiPER driver
+reports finger opening in metres and handles the physical position commands.
+The configured PiPER speed remains the hardware limit.
+
+The client assumes enabled arms in joint position mode. Leave the work area
+clear and keep access to the physical stop. On feedback faults the client stops
+sending commands and the controller retains the last target.

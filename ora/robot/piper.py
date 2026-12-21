@@ -11,10 +11,7 @@ from xml.etree import ElementTree
 
 import numpy as np
 from PIL import Image
-from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
-
-from ora.robot.controllers import EefPoseController
 
 
 def transform(xyzrpy):
@@ -48,6 +45,7 @@ def site_config(site, firmware="v183"):
         serials=serials,
         channels=[setup["can_interfaces"][a] for a in sides],
         firmware=firmware,
+        speed_percent=int(setup["can_speed_percent"]),
     )
 
 
@@ -82,6 +80,10 @@ class PiperPair:
             self.chains.append(chain)
             limits.append(bounds)
         self.lo, self.hi = np.moveaxis(np.array(limits), -1, 0)
+        # Standard PiPER limits from pyAgxArm api/constants.py. Intersect with the URDF.
+        sdk_lo, sdk_hi = np.deg2rad([[-150, 0, -170, -100, -70, -170], [150, 180, 0, 100, 70, 170]])
+        self.lo = np.maximum(self.lo, sdk_lo)
+        self.hi = np.minimum(self.hi, sdk_hi)
         # Map table +Y forward and +X right to Ora +X forward and -Y right.
         # Preserve the measured separation and relative height about the YAM midpoint.
         center = np.mean([b[:3, 3] for b in self.bases], axis=0)
@@ -109,57 +111,8 @@ class PiperPair:
             state.extend([*t[:3, 3], *t[:3, :2].T.flatten(), np.clip(1 - row[6] / self.width, 0, 1)])
         return np.array(state, np.float32)
 
-    def plan(self, q, actions, *, retime=False, steps=5):
-        """Preview joint knots. Every delta uses the SAME observation anchor."""
-        self.encode(q)
-        actions = np.asarray(actions, float)
-        if np.shape(actions) != (5, 20) or not np.isfinite(actions).all():
-            raise ValueError("Expected five finite dual-arm EEF actions")
-        if np.any((actions[:, [9, 19]] < 0) | (actions[:, [9, 19]] > 1)):
-            raise ValueError("Invalid gripper action")
-        if not 1 <= steps <= 5:
-            raise ValueError("Invalid motion horizon")
-        out = np.empty((steps, 2, 7))
-        for side, row in enumerate(np.asarray(q).reshape(2, 7)):
-            lo, hi = self.lo[side], self.hi[side]
-            seed = np.clip(row[:6], lo, hi)
-            anchor = self.fk(side, row[:6])
-            rows = actions[:steps].reshape(steps, 2, 10)[:, side]
-            deltas = [EefPoseController._rot6d_to_matrix(a[3:9], "action") for a in rows]
-            # A stationary wrist at a singularity can otherwise rotate by tens of degrees.
-            if np.max(np.linalg.norm(rows[:, :3], axis=1)) < 0.002 and np.max(
-                Rotation.from_matrix(np.array(deltas)).magnitude()
-            ) < np.deg2rad(1):
-                out[:, side, :6] = seed
-                out[:, side, 6] = self.width * (1 - rows[:, 9])
-                continue
-            for step, a in enumerate(rows):
-                goal = anchor[:3, 3] + a[:3]
-                rot = deltas[step] @ anchor[:3, :3]
 
-                def error(x):
-                    t = self.fk(side, x)
-                    return np.r_[t[:3, 3] - goal, 0.1 * Rotation.from_matrix(t[:3, :3] @ rot.T).as_rotvec()]
-
-                solution = least_squares(error, seed, bounds=(lo, hi), method="dogbox", max_nfev=40)
-                e = solution.fun
-                if (
-                    not solution.success
-                    or np.linalg.norm(e[:3]) > 0.002
-                    or np.linalg.norm(e[3:]) > 0.00175
-                    or (not retime and np.max(abs(solution.x - seed)) > 0.08)
-                ):
-                    raise ValueError(
-                        f"Rejected IK arm={side} step={step}, position error {np.linalg.norm(e[:3]) * 1000:.2f} mm, "
-                        f"rotation error {np.degrees(np.linalg.norm(e[3:]) * 10):.2f} deg, "
-                        f"joint step {np.max(abs(solution.x - seed)):.3f} rad"
-                    )
-                seed = solution.x
-                out[step, side] = np.r_[seed, self.width * (1 - a[9])]
-        return out
-
-
-def read_rgbd(serial):
+def read_camera(serial):
     if not serial.isdecimal():
         raise ValueError("Expected numeric RealSense serial")
     with urlopen(f"http://127.0.0.1:8766/frame?serial={serial}", timeout=1) as response:
@@ -169,18 +122,7 @@ def read_rgbd(serial):
     w, h = meta["width"], meta["height"]
     if meta["serial"] != serial or meta["rgb_encoding"] != "rgb8" or len(packet) != 4 + n + 5 * w * h:
         raise ValueError("Unexpected RGB-D frame")
-    if meta["aligned_to"] != "color" or meta["depth_encoding"] != "16UC1":
-        raise ValueError("Expected aligned depth")
-    return (
-        meta,
-        Image.frombytes("RGB", (w, h), packet[4 + n : 4 + n + 3 * w * h]),
-        np.frombuffer(packet, "<u2", w * h, 4 + n + 3 * w * h).reshape(h, w),
-    )
-
-
-def read_camera(serial):
-    meta, image, _ = read_rgbd(serial)
-    return meta["captured_monotonic"], image
+    return meta["captured_monotonic"], Image.frombytes("RGB", (w, h), packet[4 + n : 4 + n + 3 * w * h])
 
 
 @contextmanager
@@ -231,3 +173,58 @@ def capture(cfg, arms):
     if not all(0 <= now - t < 0.25 for t in stamps) or max(stamps) - min(stamps) > 0.1:
         raise RuntimeError("Stale or unsynchronized cameras")
     return q, images
+
+
+def make_controller(pair):
+    """Build the two calibrated PiPER chains in the official virtual-leader controller."""
+    import mujoco
+
+    from ora.robot.controllers import VirtualLeaderEefController
+
+    def values(a):
+        return " ".join(map(str, a))
+
+    def pose(frame):
+        return dict(
+            pos=values(frame[:3, 3]), quat=values(Rotation.from_matrix(frame[:3, :3]).as_quat(scalar_first=True))
+        )
+
+    xml = ElementTree.Element("mujoco")
+    ElementTree.SubElement(xml, "compiler", angle="radian")
+    world = ElementTree.SubElement(xml, "worldbody")
+    names = []
+    for side, (base, chain, tool) in enumerate(zip(pair.bases, pair.chains, pair.tools, strict=True)):
+        body = ElementTree.SubElement(world, "body", **pose(base))
+        for index, (mount, axis) in enumerate(chain):
+            body = ElementTree.SubElement(body, "body", **pose(mount))
+            name = f"arm{side}_joint{index}"
+            names.append(name)
+            ElementTree.SubElement(
+                body, "joint", name=name, axis=values(axis), range=values([pair.lo[side, index], pair.hi[side, index]])
+            )
+            ElementTree.SubElement(body, "geom", type="sphere", size=".01", contype="0", conaffinity="0")
+        ElementTree.SubElement(body, "site", name=f"tcp{side}", **pose(tool))
+    model = mujoco.MjModel.from_xml_string(ElementTree.tostring(xml, encoding="unicode"))
+    return VirtualLeaderEefController(model, names, ("tcp0", "tcp1"), continuity_cost=0.2)
+
+
+def checked(arms):
+    for arm, grip in arms:
+        status = arm.get_arm_status()
+        g = grip.get_gripper_status()
+        if any(x is None or not 0 <= time.time() - x.timestamp < 0.1 for x in (status, g)):
+            raise RuntimeError("Missing status")
+        m = status.msg
+        if (
+            m.arm_status != 0
+            or m.ctrl_mode != 1
+            or m.mode_feedback != 1
+            or arm.get_joints_enable_status_list() != [True] * 6
+            or not g.msg.foc_status.driver_enable_status
+            or g.msg.foc_status.driver_error_status
+        ):
+            raise RuntimeError(f"Unexpected controller status {m}")
+    q = measure(arms)
+    if not np.isfinite(q).all():
+        raise RuntimeError("Nonfinite feedback")
+    return q
