@@ -1,14 +1,18 @@
 # Standard PiPER pair
 
 On the station, install the official SGLang environment and apply its streaming
-patch using the supplied environment scripts. Keep the policy server and robot
+patch using the supplied environment scripts. On one-vla-2, the installed CUDA
+wheels provide the toolkit. The setup links its lib directory as lib64 and links
+libcudart.so to libcudart.so.13 so the JIT linker can find the runtime.
+Keep the policy server and robot
 client in separate terminals.
 
 ```bash
 cd ~/code/Ora
-serving/sglang/run.sh ~/models/Ora-BF16 0 18060 \
+CUDA_HOME="$PWD/envs/sglang/.venv/lib/python3.12/site-packages/nvidia/cu13" OMNI_VISION_GRAPH=0 \
+  serving/sglang/run.sh ~/models/Ora-BF16 0 18060 \
   --camera base_0_rgb=540x960 --camera left_wrist_0_rgb=360x640 --camera right_wrist_0_rgb=360x640 \
-  --max-clients 1 --max-context-tokens 16384 --prefill-graph off \
+  --mem-fraction 0.85 --max-clients 1 --max-context-tokens 16384 --prefill-graph off \
   --engine-json '{"attention_backend":"triton","enable_mixed_chunk":true,"cuda_graph_config":{"decode":{"backend":"disabled"},"prefill":{"backend":"disabled"}}}'
 ```
 
