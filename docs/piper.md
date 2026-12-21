@@ -18,9 +18,9 @@ The adapter checks active calibration and camera serials, loads both chains and 
 mounts from the calibrated URDF, and aligns their midpoint with the Ora yam_box
 frame. Table +Y becomes forward, +X becomes right. Finger opening is normalized from
 70 mm open to 0 mm closed. Each pose is relative to the same observation, with the
-rotation delta applied on the left. Images retain native 4:3 coverage. The HF path
-constrains generation to the five FSQ action slots. It does not implement streaming
-history, text routing or real-time scheduling.
+rotation delta applied on the left. Images retain native 4:3 coverage. The HF reference follows the opening text turn, retains text history, and routes
+subsequent observations to text or complete five-token FSQ actions. It recomputes
+the short context and does not reproduce the official recurrent streaming runtime.
 
 The separate piper_replay module is limited to supervised, retimed open-gripper
 motion near park. It assumes already enabled arms in joint position mode, checks
@@ -28,3 +28,17 @@ feedback and waits at every knot. It sets speed to 5 percent and leaves the last
 target active. It cannot check scene obstacles, self-collision or cable slack.
 A fault interrupts new commands, not the hardware controller. Keep physical stop
 access and verify the entire swept volume. Never replay a stale observation.
+
+Run physical closed-loop inference on the station with
+
+```bash
+scripts/piper.sh --execute --prompt "Put the yellow cube in the cup."
+```
+
+The adapter executes all five poses before capturing the next observation. It runs
+until the model reports completion, a check fails, or the operator interrupts.
+The execute flag belongs to this PiPER adapter. The five-step horizon comes from
+the checkpoint. Playback is slowed for this hardware and does not achieve official
+30 Hz timing. Current motion checks support open-gripper hovering and approaching
+the tabletop. Contact, closing around an object, and completed pick-and-place
+have not been qualified. The process exits before sending a rejected trajectory.

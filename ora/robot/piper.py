@@ -87,6 +87,7 @@ class PiperPair:
         center = np.mean([b[:3, 3] for b in self.bases], axis=0)
         align = transform([0, 0, 0, 0, 0, -np.pi / 2])
         align[:3, 3] = [0.2525, 0, 0.780] - align[:3, :3] @ center
+        self.table_to_ora = align
         self.bases = [align @ b for b in self.bases]
 
     def fk(self, side, joints):
@@ -108,7 +109,7 @@ class PiperPair:
             state.extend([*t[:3, 3], *t[:3, :2].T.flatten(), np.clip(1 - row[6] / self.width, 0, 1)])
         return np.array(state, np.float32)
 
-    def plan(self, q, actions, *, retime=False):
+    def plan(self, q, actions, *, retime=False, steps=5):
         """Preview joint knots. Every delta uses the SAME observation anchor."""
         self.encode(q)
         actions = np.asarray(actions, float)
@@ -116,14 +117,25 @@ class PiperPair:
             raise ValueError("Expected five finite dual-arm EEF actions")
         if np.any((actions[:, [9, 19]] < 0) | (actions[:, [9, 19]] > 1)):
             raise ValueError("Invalid gripper action")
-        out = np.empty((5, 2, 7))
+        if not 1 <= steps <= 5:
+            raise ValueError("Invalid motion horizon")
+        out = np.empty((steps, 2, 7))
         for side, row in enumerate(np.asarray(q).reshape(2, 7)):
             lo, hi = self.lo[side], self.hi[side]
             seed = np.clip(row[:6], lo, hi)
             anchor = self.fk(side, row[:6])
-            for step, a in enumerate(np.asarray(actions, float).reshape(5, 2, 10)[:, side]):
+            rows = actions[:steps].reshape(steps, 2, 10)[:, side]
+            deltas = [EefPoseController._rot6d_to_matrix(a[3:9], "action") for a in rows]
+            # A stationary wrist at a singularity can otherwise rotate by tens of degrees.
+            if np.max(np.linalg.norm(rows[:, :3], axis=1)) < 0.002 and np.max(
+                Rotation.from_matrix(np.array(deltas)).magnitude()
+            ) < np.deg2rad(1):
+                out[:, side, :6] = seed
+                out[:, side, 6] = self.width * (1 - rows[:, 9])
+                continue
+            for step, a in enumerate(rows):
                 goal = anchor[:3, 3] + a[:3]
-                rot = EefPoseController._rot6d_to_matrix(a[3:9], "action") @ anchor[:3, :3]
+                rot = deltas[step] @ anchor[:3, :3]
 
                 def error(x):
                     t = self.fk(side, x)
@@ -147,7 +159,7 @@ class PiperPair:
         return out
 
 
-def read_camera(serial):
+def read_rgbd(serial):
     if not serial.isdecimal():
         raise ValueError("Expected numeric RealSense serial")
     with urlopen(f"http://127.0.0.1:8766/frame?serial={serial}", timeout=1) as response:
@@ -157,7 +169,18 @@ def read_camera(serial):
     w, h = meta["width"], meta["height"]
     if meta["serial"] != serial or meta["rgb_encoding"] != "rgb8" or len(packet) != 4 + n + 5 * w * h:
         raise ValueError("Unexpected RGB-D frame")
-    return meta["captured_monotonic"], Image.frombytes("RGB", (w, h), packet[4 + n : 4 + n + 3 * w * h])
+    if meta["aligned_to"] != "color" or meta["depth_encoding"] != "16UC1":
+        raise ValueError("Expected aligned depth")
+    return (
+        meta,
+        Image.frombytes("RGB", (w, h), packet[4 + n : 4 + n + 3 * w * h]),
+        np.frombuffer(packet, "<u2", w * h, 4 + n + 3 * w * h).reshape(h, w),
+    )
+
+
+def read_camera(serial):
+    meta, image, _ = read_rgbd(serial)
+    return meta["captured_monotonic"], image
 
 
 @contextmanager

@@ -3,6 +3,7 @@
 import time
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from ora.robot.piper import measure
 
@@ -69,6 +70,11 @@ def replay(pair, arms, anchor, actions, *, resume_first=False):
         segments[0] = segments[0][idx:]
     elif np.max(abs(previous - anchor)) > 0.002:
         raise RuntimeError("Pose changed since capture")
+    return follow(arms, previous, segments)
+
+
+def follow(arms, previous, segments):
+    """Send only short position targets, waiting for measured progress."""
     for arm, _ in arms:
         arm.set_speed_percent(5)
     for i, segment in enumerate(segments):
@@ -99,3 +105,52 @@ def replay(pair, arms, anchor, actions, *, resume_first=False):
                 raise RuntimeError(f"Knot {i} failed to settle: {err}")
         print("Reached", i + 1, "max error rad", round(float(err), 5), "measured", q.tolist(), flush=True)
     return q
+
+
+def free_space(pair, anchor, knots, *, scene=None):
+    """Low-speed supervised motion in two disjoint volumes above the table."""
+    prev = anchor
+    segments = []
+    for knot in knots:
+        if not np.isfinite(knot).all() or np.any(knot[:, :6] < pair.lo) or np.any(knot[:, :6] > pair.hi):
+            raise ValueError("Invalid joint target")
+        if (
+            np.min(knot[:, 6]) < 0.064
+            or np.max(knot[:, 6]) > 0.070
+            or np.any(abs(knot[:, :6]) > np.deg2rad([40, 105, 110, 85, 68, 95]))
+        ):
+            raise ValueError("Outside supervised open-gripper envelope")
+        steps = max(4, int(np.ceil(1.875 * np.max(abs(knot[:, :6] - prev[:, :6])) / 0.012)))
+        t = np.arange(1, steps + 1)[:, None, None] / steps
+        segment = prev + (knot - prev) * t**3 * (10 - 15 * t + 6 * t**2)
+        for row in segment:
+            for side in range(2):
+                frame = pair.bases[side]
+                sign = 1 if side == 0 else -1
+                for (mount, axis), angle in zip(pair.chains[side], row[side, :6], strict=True):
+                    frame = frame @ mount
+                    frame[:3, :3] = frame[:3, :3] @ Rotation.from_rotvec(axis * angle).as_matrix()
+                    if frame[2, 3] < 0.87 or frame[1, 3] * sign < 0.115:
+                        raise ValueError("Link outside supervised volume")
+                tcp = frame @ pair.tools[side]
+                if not (0.39 < tcp[0, 3] < 0.80 and 0.115 < sign * tcp[1, 3] < 0.49 and tcp[2, 3] < 1.19):
+                    raise ValueError("TCP outside supervised volume")
+                if tcp[2, 3] <= 0.925:
+                    if scene is None:
+                        raise ValueError("Approach requires a calibrated depth scene")
+                    scene.check(tcp)
+        segments.append(segment)
+        prev = knot
+    return segments
+
+
+def execute_chunk(pair, arms, anchor, actions, *, scene=None):
+    knots = pair.plan(anchor, actions, retime=True)
+    if np.max(abs(np.diff(np.concatenate(([anchor], knots))[:, :, :6], axis=0))) > 0.18:
+        raise ValueError("Large joint jump in continuous operation")
+    segments = free_space(pair, anchor, knots, scene=scene)
+    if scene is not None and time.monotonic() - scene.stamp > 0.25:
+        raise RuntimeError("Stale scene during planning")
+    if np.max(abs(checked(arms) - anchor)) > 0.004:
+        raise RuntimeError("Pose changed during inference")
+    return follow(arms, anchor, segments)

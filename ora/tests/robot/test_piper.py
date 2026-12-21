@@ -77,3 +77,42 @@ def test_camera_binding(tmp_path):
     )
     with pytest.raises(ValueError, match="binding"):
         site_config(tmp_path)
+
+
+def test_execute_uses_complete_chunk(monkeypatch):
+    from ora.robot import piper_replay as replay
+
+    anchor = np.zeros((2, 7))
+    knots = np.zeros((5, 2, 7))
+    actions = np.zeros((5, 20))
+    calls = []
+
+    def plan(q, chunk, **kwargs):
+        assert chunk is actions
+        assert kwargs == {"retime": True}
+        return knots
+
+    def segments(pair, q, targets, **kwargs):
+        assert targets.shape == (5, 2, 7)
+        return [targets]
+
+    monkeypatch.setattr(replay, "free_space", segments)
+    monkeypatch.setattr(replay, "checked", lambda arms: anchor)
+    monkeypatch.setattr(replay, "follow", lambda arms, q, targets: calls.append(targets))
+    replay.execute_chunk(SimpleNamespace(plan=plan), [], anchor, actions)
+    assert len(calls) == 1
+    assert calls[0][0].shape[0] == 5
+
+
+def test_rejected_chunk_sends_no_commands(monkeypatch):
+    from ora.robot import piper_replay as replay
+
+    def reject(*args, **kwargs):
+        raise ValueError("Unreachable pose")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Rejected trajectory reached hardware")
+
+    monkeypatch.setattr(replay, "follow", forbidden)
+    with pytest.raises(ValueError, match="Unreachable"):
+        replay.execute_chunk(SimpleNamespace(plan=reject), [], np.zeros((2, 7)), np.zeros((5, 20)))
