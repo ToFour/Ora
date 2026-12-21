@@ -60,6 +60,9 @@ class PiperPair:
     def __init__(self, cfg):
         root = ElementTree.parse(cfg["urdf"])
         self.bases, self.chains, self.tools, limits = [], [], [], []
+        # Ora/YAM uses TCP X as the jaw axis. Rotate about the PiPER tool's
+        # local Z so the grip center and approach direction stay unchanged.
+        yam_axes = transform([0, 0, 0, 0, 0, -np.pi / 2])
         for arm in ("left", "right"):
 
             def joint(name):
@@ -69,7 +72,9 @@ class PiperPair:
                 return node
 
             self.bases.append(origin(joint("mount")))
-            self.tools.append(origin(joint("joint6_to_gripper_base")) @ origin(joint("calibrated_tcp_mount")))
+            self.tools.append(
+                origin(joint("joint6_to_gripper_base")) @ origin(joint("calibrated_tcp_mount")) @ yam_axes
+            )
             chain, bounds = [], []
             for i in range(1, 7):
                 j = joint(f"joint{i}")

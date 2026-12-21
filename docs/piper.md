@@ -31,7 +31,10 @@ virtual-leader IK and linear playback, with five targets on a 30 Hz clock.
 Observation capture starts when a chunk begins. Actual throughput depends on
 inference latency and the PiPER controller's configured speed. This station uses
 640×480 RGB-D source images and resizes them to the YAM box input contract.
-The robot model comes from the active calibrated PiPER URDF. The PiPER driver
+The robot model comes from the active calibrated PiPER URDF. The adapter rotates
+the calibrated tool frame by -90 degrees about its local Z for both state encoding
+and IK. This aligns the jaw axis with Ora's YAM convention and keeps the tool center
+and world-frame action axes unchanged. The PiPER driver
 reports finger opening in metres and handles the physical position commands.
 The configured PiPER speed remains the hardware limit.
 

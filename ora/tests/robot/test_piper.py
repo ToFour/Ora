@@ -32,7 +32,7 @@ def test_state_axes_and_grip(pair):
     q[0, 6] = 0.07
     state = pair.encode(q).reshape(2, 10)
     np.testing.assert_allclose(state[:, :3], [[0.2525, 0.195, 0.92], [0.2525, -0.435, 0.92]], atol=1e-6)
-    np.testing.assert_allclose(state[0, 3:9], [0, -1, 0, 1, 0, 0], atol=1e-6)
+    np.testing.assert_allclose(state[0, 3:9], [-1, 0, 0, 0, -1, 0], atol=1e-6)
     assert state[:, 9].tolist() == [0, 1]
 
 
