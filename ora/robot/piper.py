@@ -208,23 +208,42 @@ def make_controller(pair):
     return VirtualLeaderEefController(model, names, ("tcp0", "tcp1"), continuity_cost=0.2)
 
 
-def checked(arms):
-    for arm, grip in arms:
+def checked(arms, *, preparing=False):
+    modes = (1, 0xFF) if preparing else (1,)
+    for side, (arm, grip) in zip(("left", "right"), arms, strict=True):
         status = arm.get_arm_status()
         g = grip.get_gripper_status()
         if any(x is None or not 0 <= time.time() - x.timestamp < 0.1 for x in (status, g)):
-            raise RuntimeError("Missing status")
+            raise RuntimeError(f"{side} PiPER status missing or stale")
         m = status.msg
         if (
             m.arm_status != 0
             or m.ctrl_mode != 1
-            or m.mode_feedback != 1
+            or m.mode_feedback not in modes
             or arm.get_joints_enable_status_list() != [True] * 6
             or not g.msg.foc_status.driver_enable_status
             or g.msg.foc_status.driver_error_status
         ):
-            raise RuntimeError(f"Unexpected controller status {m}")
+            raise RuntimeError(f"{side} PiPER unexpected controller status {m}")
     q = measure(arms)
     if not np.isfinite(q).all():
         raise RuntimeError("Nonfinite feedback")
     return q
+
+
+def prepare_joint_mode(arms, speed_percent):
+    """Set SDK speed, then request joint mode before sending any position target."""
+    checked(arms, preparing=True)
+    for arm, _ in arms:
+        # The SDK sends 0xFF for the speed-only command. Some firmware echoes it.
+        arm.set_speed_percent(speed_percent)
+        arm.set_motion_mode("j")
+    deadline = time.monotonic() + 0.5
+    while True:
+        checked(arms, preparing=True)
+        if all((status := arm.get_arm_status()) is not None and status.msg.mode_feedback == 1 for arm, _ in arms):
+            checked(arms)
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError("PiPER did not acknowledge MOVE_J after setting speed")
+        time.sleep(0.01)

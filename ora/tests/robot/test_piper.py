@@ -55,3 +55,41 @@ def test_camera_binding(tmp_path):
     )
     with pytest.raises(ValueError, match="binding"):
         site_config(tmp_path)
+
+
+def test_speed_feedback_is_transient_during_joint_mode_setup():
+    import time
+
+    from ora.robot.piper import checked, prepare_joint_mode
+
+    class Arm:
+        mode = 1
+
+        def set_speed_percent(self, _):
+            self.mode = 0xFF
+
+        def set_motion_mode(self, mode):
+            assert mode == "j"
+            self.mode = 1
+
+        def get_arm_status(self):
+            return SimpleNamespace(
+                timestamp=time.time(), msg=SimpleNamespace(arm_status=0, ctrl_mode=1, mode_feedback=self.mode)
+            )
+
+        def get_joints_enable_status_list(self):
+            return [True] * 6
+
+        def get_joint_angles(self):
+            return SimpleNamespace(timestamp=time.time(), msg=[0.0] * 6)
+
+    def grip_status():
+        foc = SimpleNamespace(driver_enable_status=True, driver_error_status=False)
+        return SimpleNamespace(timestamp=time.time(), msg=SimpleNamespace(mode="width", value=0.07, foc_status=foc))
+
+    arms = [(Arm(), SimpleNamespace(get_gripper_status=grip_status)) for _ in range(2)]
+    arms[0][0].set_speed_percent(10)
+    with pytest.raises(RuntimeError, match="left PiPER"):
+        checked(arms)
+    prepare_joint_mode(arms, 10)
+    assert checked(arms).shape == (2, 7)

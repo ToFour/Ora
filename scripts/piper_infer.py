@@ -10,7 +10,7 @@ import numpy as np
 from ora.playground.presets import PRESETS
 from ora.robot.cameras import model_input, resize_camera_rgb
 from ora.robot.client import StreamingPolicyClient
-from ora.robot.piper import PiperPair, capture, checked, make_controller, site_config, station
+from ora.robot.piper import PiperPair, capture, checked, make_controller, prepare_joint_mode, site_config, station
 from ora.robot.yamctl import LinearChunkPlayback
 
 PERIOD = 1 / 30
@@ -99,9 +99,7 @@ async def run(args, cfg, pair, arms):
             raise RuntimeError("Model server must support JPEG observations")
         await client.start(args.prompt, sampling=REAL["decode"], camera_shapes=shapes)
         if args.execute:
-            checked(arms)
-            for arm, _ in arms:
-                arm.set_speed_percent(cfg["speed_percent"])
+            prepare_joint_mode(arms, cfg["speed_percent"])
         bounds = np.zeros((2, 7, 2))
         bounds[:, :6, 0] = pair.lo
         bounds[:, :6, 1] = pair.hi
