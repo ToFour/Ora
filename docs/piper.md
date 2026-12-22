@@ -41,3 +41,21 @@ The configured PiPER speed remains the hardware limit.
 The client assumes enabled arms in joint position mode. Leave the work area
 clear and keep access to the physical stop. On feedback faults the client stops
 sending commands and the controller retains the last target.
+
+Each completed policy turn prints the text returned by Ora and appends a record
+to `logs/piper-<session>.jsonl` with the prompt, measured state, text list
+(`reasoning`) and predicted actions. An empty list means no text turn preceded
+the action. The log records predictions before planning, not motion feedback.
+
+## Offline Home fit
+
+On one-vla-2, from the repo root, run
+
+```bash
+PYTHONPATH=.:.piper-deps:serving/sglang ../one_vla/.venv/bin/python scripts/piper_home.py
+```
+
+This uses the default YAM station and HOME_Q, computes both grasp sites, fits
+the calibrated PiPER URDF within joint limits and checks the complete encoded
+state. The result assumes fully open grippers. It does not connect to CAN,
+check collisions, plan a transition or change the startup pose.

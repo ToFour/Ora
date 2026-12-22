@@ -93,3 +93,17 @@ def test_speed_feedback_is_transient_during_joint_mode_setup():
         checked(arms)
     prepare_joint_mode(arms, 10)
     assert checked(arms).shape == (2, 7)
+
+
+def test_ora_text_log(tmp_path, capsys):
+    from ora.robot.client import Turn
+    from scripts.piper_infer import log_turn
+
+    path = tmp_path / "session.jsonl"
+    actions = np.zeros((5, 20))
+    for i, turn in enumerate([Turn(actions, ["测试\n一", "二"]), Turn(None)]):
+        log_turn(path, i, "test", np.zeros(20), turn)
+    first, last = map(json.loads, path.read_text().splitlines())
+    assert first["reasoning"] == ["测试\n一", "二"] and first["actions"] == actions.tolist()
+    assert last["reasoning"] == [] and last["actions"] is None
+    assert capsys.readouterr().out == "[Ora 0] 测试\n一\n[Ora 0] 二\n"

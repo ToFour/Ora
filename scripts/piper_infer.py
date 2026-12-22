@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import json
 import time
 from pathlib import Path
 
@@ -82,6 +83,21 @@ async def while_playing(awaitable, worker):
             await asyncio.gather(task, return_exceptions=True)
 
 
+def log_turn(path, index, prompt, state, turn):
+    record = {
+        "time_ns": time.time_ns(),
+        "turn": index,
+        "prompt": prompt,
+        "state": np.asarray(state).tolist(),
+        "reasoning": turn.reasoning,
+        "actions": None if turn.actions is None else turn.actions.tolist(),
+    }
+    with path.open("a", encoding="utf-8") as stream:
+        print(json.dumps(record, ensure_ascii=False), file=stream)
+    for message in turn.reasoning:
+        print(f"[Ora {index}] {message}", flush=True)
+
+
 async def run(args, cfg, pair, arms):
     model = make_controller(pair) if args.execute else None
     async with StreamingPolicyClient(args.model, robot_id="piper") as client:
@@ -98,6 +114,10 @@ async def run(args, cfg, pair, arms):
         if not client.jpeg:
             raise RuntimeError("Model server must support JPEG observations")
         await client.start(args.prompt, sampling=REAL["decode"], camera_shapes=shapes)
+        log_path = Path("logs") / f"{client.session_id}.jsonl"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        print("Ora log", log_path.resolve(), flush=True)
+        index = 0
         if args.execute:
             prepare_joint_mode(arms, cfg["speed_percent"])
         bounds = np.zeros((2, 7, 2))
@@ -110,6 +130,8 @@ async def run(args, cfg, pair, arms):
         try:
             while True:
                 turn = await while_playing(client.act(images, state), worker)
+                await while_playing(asyncio.to_thread(log_turn, log_path, index, args.prompt, state, turn), worker)
+                index += 1
                 if turn.actions is None:
                     while engine is not None and (engine.nq or engine.active_identity is not None):
                         await while_playing(asyncio.sleep(PERIOD), worker)
