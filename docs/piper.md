@@ -55,7 +55,9 @@ On one-vla-2, from the repo root, run
 PYTHONPATH=.:.piper-deps:serving/sglang ../one_vla/.venv/bin/python scripts/piper_home.py
 ```
 
-This uses the default YAM station and HOME_Q, computes both grasp sites, fits
-the calibrated PiPER URDF within joint limits and checks the complete encoded
-state. The result assumes fully open grippers. It does not connect to CAN,
-check collisions, plan a transition or change the startup pose.
+This fits the directions of the J2–J3 and J3–J4 segments, the J6 axis and
+the finger slide direction of the default YAM HOME_Q in the Ora world frame.
+The solver uses the calibrated standard PiPER URDF and joint limits. TCP offsets
+and the encoded state are reported after fitting and never enter the objective.
+Grippers are assumed fully open. This offline calculation does not connect to
+CAN, check collisions, plan a transition or change the startup pose.
