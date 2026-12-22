@@ -107,3 +107,25 @@ def test_ora_text_log(tmp_path, capsys):
     assert first["reasoning"] == ["测试\n一", "二"] and first["actions"] == actions.tolist()
     assert last["reasoning"] == [] and last["actions"] is None
     assert capsys.readouterr().out == "[Ora 0] 测试\n一\n[Ora 0] 二\n"
+
+
+def test_comparison_flange_conversion(pair):
+    from scipy.spatial.transform import Rotation
+    from scripts.piper_compare import goals
+
+    q = np.zeros((2, 7))
+    q[:, 6] = pair.width
+    state = pair.encode(q)
+    identity = [1, 0, 0, 0, 1, 0]
+    action = np.array([0.01, -0.02, 0.03, *identity, 0] * 2)
+    for side in (0, 1):
+        target = goals(pair, state, [action], side)[0]
+        xyzrpy = np.array(target["flange_pose"])
+        flange = np.eye(4)
+        flange[:3, :3] = Rotation.from_euler("xyz", xyzrpy[3:]).as_matrix()
+        flange[:3, 3] = xyzrpy[:3]
+        reconstructed = pair.bases[side] @ flange @ pair.tools[side]
+        np.testing.assert_allclose(
+            reconstructed[:3, 3], pair.fk(side, q[side, :6])[:3, 3] + [0.01, -0.02, 0.03], atol=1e-7
+        )
+        np.testing.assert_allclose(reconstructed[:3, :3], pair.fk(side, q[side, :6])[:3, :3], atol=1e-7)
