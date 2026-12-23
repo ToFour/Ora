@@ -11,7 +11,7 @@ import asyncio
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
 
@@ -48,6 +48,8 @@ class StreamingPolicyClient:
     def __init__(self, url: str, *, robot_id: str = "policy-client", jpeg: bool = True, timeout_s: float = 300.0):
         self.url, self.robot_id, self.jpeg, self.timeout_s = url, robot_id, jpeg, timeout_s
         self.ws = self.hello = None
+        self.on_observation: Callable[[dict], None] | None = None  # first wire observation per act()
+        self.on_text: Callable[[str | None], None] | None = None  # text fragment, None ends a message
         self.session_id, self.seq, self.paused, self.sampling = None, 0, False, {}
 
     async def __aenter__(self) -> StreamingPolicyClient:
@@ -76,6 +78,11 @@ class StreamingPolicyClient:
         while True:
             m = unpack_message(await asyncio.wait_for(self.ws.recv(), self.timeout_s))
             events.append(m)
+            if self.on_text is not None:
+                if m["type"] == "text_delta":
+                    self.on_text(m["text"])
+                elif m["type"] == "text_done":
+                    self.on_text(None)
             if m["type"] == "error":
                 raise PolicyError(f"{m.get('code')}: {m.get('message')}")
             if m["type"] == "observation_status" and m["status"] in ("rejected", "stale"):
@@ -111,8 +118,11 @@ class StreamingPolicyClient:
             await self._until("auto_advance_state")
             self.paused = False
         turn, obs = Turn(None), Observation(images, state)
-        for _ in range(max_reasoning_turns + 1):
-            await self._send(MessageType.OBSERVATION, **self._observation(obs))
+        for attempt in range(max_reasoning_turns + 1):
+            payload = self._observation(obs)
+            await self._send(MessageType.OBSERVATION, **payload)
+            if attempt == 0 and self.on_observation is not None:
+                await asyncio.to_thread(self.on_observation, payload)
             events = await self._until("action_chunk", "text_done", "episode_closed")
             text = "".join(e["text"] for e in events if e["type"] == "text_delta")
             turn.debug = next((e["fields"] for e in reversed(events) if e["type"] == "debug"), turn.debug)
@@ -130,7 +140,9 @@ class StreamingPolicyClient:
         Pauses robot turns until the next ``act``."""
         payload: dict[str, Any] = {"text": text}
         if observation is not None:
-            payload["observation"] = make_message(MessageType.OBSERVATION, self.session_id, **self._observation(observation))
+            payload["observation"] = make_message(
+                MessageType.OBSERVATION, self.session_id, **self._observation(observation)
+            )
         else:
             payload.update({k: v for k, v in self.sampling.items() if k in ("text_temperature", "text_top_k")})
         if attachment is not None:

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ora · PiPER 控制台</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#322e26;background:linear-gradient(125deg,#ded5bf,#f4f2e9 56%,#dcdcc4);font:15px/1.6 system-ui,sans-serif}
+main{height:100dvh;max-width:1400px;margin:auto;padding:16px;display:flex;flex-direction:column;gap:10px}
+section,form{background:#fffcf4ed;border:1px solid #ffffffab;border-radius:21px;box-shadow:0 5px 24px #5a442510;overflow:hidden}
+header,footer,.line{display:flex;align-items:center;gap:12px}header{padding:15px 21px}strong{font:bold 26px Georgia}small,.mono{color:#726c60;font:12px monospace}.spacer{flex:1}
+#status{font-size:13px}#status:before{content:'';display:inline-block;background:#77953b;border-radius:50%;width:8px;height:8px;margin-right:7px}
+#views{display:grid;grid-template-columns:2fr 1fr 1fr;gap:6px;padding:0 14px 14px}figure{margin:0;position:relative;background:#252722;border-radius:12px;overflow:hidden;cursor:zoom-in}figure img{width:100%;display:block;height:clamp(110px,25vh,310px);object-fit:contain}figcaption{position:absolute;left:8px;bottom:8px;background:#211f1aba;color:white;font-size:12px;border-radius:7px;padding:2px 8px}
+#panel{flex:1;min-height:0;display:flex;flex-direction:column}#feed{overflow:auto;padding:0 18px 14px;flex:1}
+article{padding:12px 14px;border-left:2px solid #ccce93;border-top:1px solid #e9e4d6;overflow-wrap:anywhere;white-space:pre-wrap}
+b{font: bold 11px monospace;background:#d4df97;border-radius:4px;padding:2px 6px;margin-right:10px}.YOU{border-color:#bbb09a}.YOU b{background:#eee7d6}.ACT{border-color:#ef9866;background:#f7ebdd77;font:13px monospace}.ACT b{background:#f5b688}.ERR,#error{color:#aa3333}details{color:#696456;font-size:14px;margin:6px 0}
+form{padding:14px 20px}textarea{font:18px/1.5 system-ui;resize:none;width:100%;background:none;border:none;color:inherit;outline:none}button,select{border:none;padding:9px 15px;border-radius:13px;font:inherit;background:#eee9dd;color:inherit;cursor:pointer}button:hover{filter:brightness(.95)}button:disabled{opacity:.5;cursor:default}#send{background:#edca5e;font-weight:600}#stop{color:#ae283b;background:#f5e0da}
+#empty{display:grid;place-content:center;height:100%;text-align:center;gap:12px}h2{font-weight:500;margin:0;font-size:21px}#error{font-size:13px}dialog{border:none;border-radius:16px;background:#222;max-width:96vw}dialog img{display:block;width:80vw;object-fit:contain;max-width:88vw;max-height:80vh}dialog::backdrop{background:#222b}
+@media(max-width:650px){main{padding:6px}footer{flex-wrap:wrap;gap:6px}footer small,header small:not(#source){display:none}form{padding:10px}button,select{padding:8px}#views{grid-template-columns:repeat(3,1fr)}figure img{height:90px}header{padding:10px}#feed{padding:0 8px}article{padding:8px}}
+label{display:flex;align-items:center;gap:9px;cursor:pointer;font-weight:600;font-size:14px}
+input{appearance:none;margin:0;width:46px;height:26px;background:#b1afa6;border-radius:20px;padding:3px;cursor:pointer}
+input:before{content:"";display:block;border-radius:50%;width:20px;height:20px;background:white;box-shadow:0 1px 4px #0002;transition:transform .15s}
+input:checked{background:#ce4934}input:checked:before{transform:translateX(20px)}label:has(:checked){color:#b23927}
+</style>
+<main>
+<section><header><strong>Ora</strong><small>PiPER / 双臂</small><span class="spacer"></span><small id="source"></small><span id="status">连接中</span></header>
+<div id="views"></div></section>
+<section id="panel"><header>会话记录 <span class="spacer"></span><small id="obs"></small></header>
+<div id="feed"><div id="empty"><h2>想让 Ora 做什么？</h2><button id="example">Pick up the cube and place it in the large cup. ↙</button><span class="mono">点击示例填入指令</span></div></div></section>
+<form><textarea maxlength="2000" rows="2" placeholder="输入新指令或问题…" aria-label="指令"></textarea><div id="error"></div>
+<footer><label><input type="checkbox" role="switch" autocomplete="off">真机执行</label><small id="hint"></small><span class="spacer"></span><button type="button" id="stop" disabled>■ 停止</button><button id="send" disabled>发送 ↑</button></footer></form>
+</main><dialog><img alt="放大画面"></dialog>
+<script>
+const $=s=>document.querySelector(s), field=$('textarea'), feed=$('#feed'), mode=$('input')
+let seenActive=false,session="",rev=-1, active=false, busy=false, online=false, pending=false, executing=false
+$('#example').onclick=()=>{field.value=$('#example').textContent.slice(0,-2);field.focus()}
+const dialog=$('dialog'), zoom=$('dialog img')
+const fresh=[false,false,false]
+function statusLabel(){
+ const count=fresh.filter(Boolean).length
+ $('#source').textContent=count===3?'● 三路实时画面':'实时画面 '+count+' / 3'
+ $('#source').style.color=count===3?'#54722e':'#a64823'
+}
+;['主视角','左腕','右腕'].forEach((name,i)=>{
+ const f=document.createElement('figure'),im=new Image(),c=document.createElement('figcaption')
+ c.textContent=name+' · 连接中';im.alt=name;f.append(im,c);$('#views').append(f)
+ f.onclick=()=>{
+  if(!fresh[i])return
+  zoom.src=im.src;dialog.dataset.cam=String(i);dialog.showModal()
+ }
+ let previous='',url=''
+ async function next(){
+  const start=performance.now()
+  try{
+   const res=await fetch('/camera/'+i,{cache:'no-store',signal:AbortSignal.timeout(1200)})
+   if(!res.ok)throw Error()
+   const stamp=res.headers.get('X-Captured'),blob=await res.blob()
+   if(stamp!==previous){
+    const old=url
+    url=URL.createObjectURL(blob);im.src=url
+    if(dialog.open&&dialog.dataset.cam===String(i))zoom.src=url
+    if(old)URL.revokeObjectURL(old)
+    previous=stamp
+   }
+   im.style.visibility='visible';c.textContent=name;fresh[i]=true
+  }catch{
+   fresh[i]=false;im.style.visibility='hidden';c.textContent=name+' · 画面中断'
+   if(dialog.open&&dialog.dataset.cam===String(i))dialog.close()
+  }
+  statusLabel()
+  setTimeout(next,fresh[i]?Math.max(0,83-(performance.now()-start)):600)
+ }
+ next()
+})
+dialog.onclick=()=>dialog.close()
+function render(events){
+ const follow=feed.scrollHeight-feed.scrollTop-feed.clientHeight<64
+ const nodes=events.map((e,i)=>{
+  const row=document.createElement('article'),tag=document.createElement('b')
+  tag.textContent=row.className=e.kind;row.append(tag)
+  if(e.kind==='ACT'){
+   const ms=[...e.ms].sort((a,b)=>a-b)
+   row.append(e.count+' action chunks  ·  p50 '+ms[Math.floor(ms.length/2)]+' ms  ·  max '+ms[ms.length-1]+' ms')
+  }else if(e.kind==='THINK'){
+   const meta=document.createElement('small'),d=document.createElement('details'),s=document.createElement('summary')
+   meta.textContent='OBS '+e.obs;row.append(meta)
+   const [thought,...rest]=e.text.split('</think>')
+   s.textContent='Ora 推理文本';const old=feed.children[i]&&feed.children[i].querySelector("details");d.open=old?old.open:true
+   d.append(s,thought.replace('<think>','').trim());row.append(d,rest.join('').trim())
+  }else row.append(e.text)
+  return row
+ })
+ feed.replaceChildren(...nodes);if(follow)feed.scrollTop=feed.scrollHeight
+}
+function update(){
+ mode.disabled=(active&&!executing)||busy||!online
+ $('#send').disabled=!online||busy||pending||(active&&!executing)
+ $('#stop').disabled=!active||!online
+ $('#send').textContent=pending?'等待发送':active?'追加 ↑':'发送 ↑'
+ $('#hint').textContent=active?'停止发送不等于硬件急停，关闭页面不会停止任务':mode.checked?'双臂先回 Home，夹爪全开':'仅预测一段，不下发动作'
+}
+mode.onchange=()=>{if(active&&executing&&!mode.checked)command('stop');update()}
+async function poll(){
+ try{
+  const r=await fetch('/state?rev='+rev,{signal:AbortSignal.timeout(3000)})
+  const a=await r.json();session=a.session;online=true;active=a.active;pending=a.pending;executing=a.execute
+  $('#status').textContent=a.status
+  if(active&&executing&&!seenActive)mode.checked=true;seenActive=active
+  $('#obs').textContent='OBS '+a.index
+  if(a.events&&a.events.length)render(a.events);rev=a.revision
+ }catch{online=false;$('#status').textContent='连接中断 · 请核实真机状态'}
+ update();setTimeout(poll,350)
+}
+async function command(action){
+ const text=field.value.trim()
+ if(action!=='stop'&&!text)return
+ if(action==='execute'&&!confirm('双臂将回 Home、全开夹爪并执行任务。请确认工作区清空、现场有人监护且急停可用。\n'+text))return
+ busy=true;update();$('#error').textContent=''
+ try{
+  const r=await fetch('/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:action,text,session})})
+  if(!r.ok)throw Error(await r.text())
+  if(action!=='stop')field.value=''
+  feed.scrollTop=feed.scrollHeight
+ }catch(e){$('#error').textContent=e.message}
+ finally{busy=false;update()}
+}
+$('form').onsubmit=e=>{e.preventDefault();if(!$('#send').disabled)command(active?'chat':mode.checked?'execute':'preview')}
+$('#stop').onclick=()=>command('stop')
+field.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('form').requestSubmit()}}
+poll()
+</script></html>
