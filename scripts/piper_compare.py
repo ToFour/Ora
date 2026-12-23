@@ -98,6 +98,29 @@ def main():
                 current = measure(arms)
                 if np.max(abs(current[1 - side] - before[1 - side])) > 0.005:
                     raise RuntimeError("Other arm changed")
+                if np.max(abs(current[:, 6] - before[:, 6])) > 0.002:
+                    raise RuntimeError("Gripper feedback changed")
+                for k, (device, gripper) in enumerate(arms):
+                    feedback = device.get_arm_status()
+                    grip_feedback = gripper.get_gripper_status()
+                    if any(x is None or not 0 <= time.time() - x.timestamp < 0.1 for x in (feedback, grip_feedback)):
+                        raise RuntimeError("Status feedback stale")
+                    msg = feedback.msg
+                    allowed = (0, 255) if k == side and args.method == "movep" else (1, 255)
+                    if msg.arm_status != 0 or msg.ctrl_mode != 1 or msg.mode_feedback not in allowed:
+                        raise RuntimeError(f"Unexpected mode or fault: {msg}")
+                    if device.get_joints_enable_status_list() != [True] * 6:
+                        raise RuntimeError("Joint enable state changed")
+                tcp = pair.fk(side, current[side, :6])
+                table = np.linalg.inv(pair.table_to_ora) @ tcp
+                finger_points = table[:3, 3] + np.array([[0.05, 0, 0], [-0.05, 0, 0]]) @ table[:3, :3].T
+                if finger_points[:, 2].min() < 0.05:
+                    raise RuntimeError("Finger-table clearance below 50 mm")
+                if np.linalg.norm(tcp[:3, 3] - pair.fk(side, before[side, :6])[:3, 3]) > 0.12:
+                    raise RuntimeError("TCP left the endpoint test region")
+                other_tcp = pair.fk(1 - side, current[1 - side, :6])
+                if np.linalg.norm(tcp[:3, 3] - other_tcp[:3, 3]) < 0.20:
+                    raise RuntimeError("Arms approaching each other")
                 status = arm.get_arm_status().msg
                 if status.arm_status != 0 or status.ctrl_mode != 1:
                     raise RuntimeError(f"Controller fault: {status}")
@@ -122,6 +145,8 @@ def main():
             print("RESULT", result)
         except Exception as exc:
             result["error"] = str(exc)
+            arm.electronic_emergency_stop()
+            result["emergency_stop_sent"] = True
             raise
         finally:
             result["feedback"] = history

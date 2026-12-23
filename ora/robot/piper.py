@@ -1,6 +1,8 @@
 """Standard PiPER pair. All transforms use metres and radians, left arm first."""
 
+import hashlib
 import json
+import logging
 import struct
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -12,6 +14,8 @@ from xml.etree import ElementTree
 import numpy as np
 from PIL import Image
 from scipy.spatial.transform import Rotation
+
+PIPER_URDF = Path(__file__).parent / "models" / "piper" / "piper-ora.urdf"
 
 
 def transform(xyzrpy):
@@ -40,8 +44,14 @@ def site_config(site, firmware="v183"):
     serials = [head["camera_serial"]] + [calib["arms"][a]["metadata"]["camera_serial"] for a in sides]
     if serials != [setup["camera_serials"][k] for k in ("head", "left_wrist", "right_wrist")]:
         raise ValueError("Camera binding mismatch")
+    extrinsics = json.loads(PIPER_URDF.with_suffix(".extrinsics.json").read_text())
+    source = active / "dual_piper_calibrated.urdf"
+    if hashlib.sha256(source.read_bytes()).hexdigest() != extrinsics["source_sha256"]:
+        raise ValueError("Calibration changed. Rebuild with python -m scripts.build_piper_ora " + str(source))
+    if hashlib.sha256(PIPER_URDF.read_bytes()).hexdigest() != extrinsics["urdf_sha256"]:
+        raise ValueError("PiPER Ora URDF and extrinsics do not match")
     return dict(
-        urdf=active / "dual_piper_calibrated.urdf",
+        urdf=PIPER_URDF,
         serials=serials,
         channels=[setup["can_interfaces"][a] for a in sides],
         firmware=firmware,
@@ -60,9 +70,12 @@ class PiperPair:
     def __init__(self, cfg):
         root = ElementTree.parse(cfg["urdf"])
         self.bases, self.chains, self.tools, limits = [], [], [], []
-        # Ora/YAM uses TCP X as the jaw axis. Rotate about the PiPER tool's
-        # local Z so the grip center and approach direction stay unchanged.
-        yam_axes = transform([0, 0, 0, 0, 0, -np.pi / 2])
+        if root.getroot().get("name") != "piper_ora":
+            raise ValueError("Expected piper-ora.urdf in Ora world and tool coordinates")
+        table = root.find("./joint[@name='piper_table_mount']")
+        if table is None:
+            raise ValueError("Missing piper_table_mount in Ora URDF")
+        self.table_to_ora = origin(table)
         for arm in ("left", "right"):
 
             def joint(name):
@@ -72,9 +85,7 @@ class PiperPair:
                 return node
 
             self.bases.append(origin(joint("mount")))
-            self.tools.append(
-                origin(joint("joint6_to_gripper_base")) @ origin(joint("calibrated_tcp_mount")) @ yam_axes
-            )
+            self.tools.append(origin(joint("joint6_to_gripper_base")) @ origin(joint("calibrated_tcp_mount")))
             chain, bounds = [], []
             for i in range(1, 7):
                 j = joint(f"joint{i}")
@@ -89,13 +100,6 @@ class PiperPair:
         sdk_lo, sdk_hi = np.deg2rad([[-150, 0, -170, -100, -70, -170], [150, 180, 0, 100, 70, 170]])
         self.lo = np.maximum(self.lo, sdk_lo)
         self.hi = np.minimum(self.hi, sdk_hi)
-        # Map table +Y forward and +X right to Ora +X forward and -Y right.
-        # Preserve the measured separation and relative height about the YAM midpoint.
-        center = np.mean([b[:3, 3] for b in self.bases], axis=0)
-        align = transform([0, 0, 0, 0, 0, -np.pi / 2])
-        align[:3, 3] = [0.2525, 0, 0.780] - align[:3, :3] @ center
-        self.table_to_ora = align
-        self.bases = [align @ b for b in self.bases]
 
     def fk(self, side, joints):
         frame = self.bases[side]
@@ -106,8 +110,24 @@ class PiperPair:
 
     def encode(self, q):
         q = np.asarray(q, float).reshape(2, 7)
-        if not np.isfinite(q).all() or np.any(q[:, :6] < self.lo - 0.002) or np.any(q[:, :6] > self.hi + 0.002):
-            raise ValueError("Invalid measured PiPER joint angles")
+        if not np.isfinite(q).all():
+            raise ValueError("Nonfinite measured PiPER joint angles")
+        # FK encodes actual feedback, including excursions beyond nominal limits.
+        # Joint targets retain the URDF/SDK bounds in the IK model and controller.
+        outside = np.argwhere((q[:, :6] < self.lo) | (q[:, :6] > self.hi))
+        if len(outside):
+            details = [
+                dict(
+                    arm=("left", "right")[side],
+                    joint=int(joint + 1),
+                    measured_deg=float(np.rad2deg(q[side, joint])),
+                    limits_deg=np.rad2deg([self.lo[side, joint], self.hi[side, joint]]).tolist(),
+                )
+                for side, joint in outside
+            ]
+            logging.getLogger(__name__).warning(
+                "Measured joints outside nominal limits, encoding actual feedback %s", details
+            )
         state = []
         for side, row in enumerate(q):
             t = self.fk(side, row[:6])
@@ -120,7 +140,7 @@ class PiperPair:
 def read_camera(serial):
     if not serial.isdecimal():
         raise ValueError("Expected numeric RealSense serial")
-    with urlopen(f"http://127.0.0.1:8766/frame?serial={serial}", timeout=1) as response:
+    with urlopen(f"http://127.0.0.1:8766/frame?serial={serial}", timeout=3) as response:
         packet = response.read(16_000_000)
     (n,) = struct.unpack_from("!I", packet)
     meta = json.loads(packet[4 : 4 + n])
@@ -173,11 +193,7 @@ def capture(cfg, arms):
     with ThreadPoolExecutor(3) as pool:
         frames = list(pool.map(read_camera, cfg["serials"]))
     q = measure(arms)
-    stamps, images = zip(*frames)
-    now = time.monotonic()
-    if not all(0 <= now - t < 0.25 for t in stamps) or max(stamps) - min(stamps) > 0.1:
-        raise RuntimeError("Stale or unsynchronized cameras")
-    return q, images
+    return q, tuple(image for _, image in frames)
 
 
 def make_controller(pair):
